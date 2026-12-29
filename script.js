@@ -3,6 +3,7 @@ var AUDIO_RING_SIZE = 64000;
 var AUDIO_PREBUFFER_SAMPLES = 4096; // ~42ms stereo (2048 frames)
 var AUDIO_MAX_DRIFT_SAMPLES = 48000; // ~500ms stereo before resync
 var SAVE_PAIR_VERSION = 1;
+var SAVE_FILE_MAGIC = "DWSAVE01";
 
 const SaveTypes = {
 	Savestate: "savestate",
@@ -31,6 +32,7 @@ class MyClass {
         this.lastHeapLength = 0;
         this.rafId = null;
         this.isSaving = false;
+        this._pendingExportSaveFile = false;
         this.isCleanedUp = false;
         this._canvasClickBound = null;
         this._audioResumeBound = null;
@@ -101,6 +103,10 @@ class MyClass {
         ];
         document.getElementById('file-upload').addEventListener('change', this.uploadRom.bind(this));
         document.getElementById('file-import').addEventListener('change', this.importFiles.bind(this));
+        const saveFileInput = document.getElementById('save-file-import');
+        if (saveFileInput) {
+            saveFileInput.addEventListener('change', this.importSaveFile.bind(this));
+        }
 
         this.rivetsData = {
             mobileMode: false,
@@ -2473,6 +2479,7 @@ class MyClass {
             toastr.info('Save already in progress...');
             return;
         }
+        this._pendingExportSaveFile = false;
         Module._neil_serialize();
     }
 
@@ -2481,12 +2488,169 @@ class MyClass {
         myClass.loadStateAndDiskAtomic();
     }
 
+    /**
+     * Trigger serialization and download BOTH emulator state and virtual hard drive
+     * as a single portable .dws file for moving saves across machines.
+     */
+    exportSaveFile() {
+        console.log('exportSaveFile');
+        if (this.isSaving) {
+            toastr.info('Save already in progress...');
+            return;
+        }
+        this._pendingExportSaveFile = true;
+        toastr.info('Preparing save file...');
+        Module._neil_serialize();
+    }
+
+    downloadSaveFileBundle(stateBytes) {
+        const keyBase = this.getStorageKeyBase();
+        const imgPath = '/' + this.base_name + '.img';
+        let diskBytes;
+        try {
+            diskBytes = this.readMemfsFileZeroCopy(imgPath);
+        } catch (err) {
+            console.error('Failed to read virtual disk for export:', imgPath, err);
+            toastr.error('Could not read virtual hard drive to export save file');
+            return;
+        }
+
+        const header = {
+            version: SAVE_PAIR_VERSION,
+            gameKey: keyBase,
+            timestamp: Date.now(),
+            hasState: true,
+            stateSize: stateBytes.byteLength,
+            diskSize: diskBytes.byteLength,
+        };
+        const encoder = new TextEncoder();
+        const magicBytes = encoder.encode(SAVE_FILE_MAGIC); // 8 bytes
+        const headerBytes = encoder.encode(JSON.stringify(header));
+        const lenBuffer = new ArrayBuffer(4);
+        new DataView(lenBuffer).setUint32(0, headerBytes.byteLength, true);
+
+        // Zero-copy Blob assembly so we don't allocate a second 250–512MB buffer in RAM
+        const blob = new Blob(
+            [magicBytes, new Uint8Array(lenBuffer), headerBytes, stateBytes, diskBytes],
+            { type: 'application/octet-stream' }
+        );
+        stateBytes = null;
+        diskBytes = null;
+
+        const filename = `${keyBase}-save.dws`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        // Revoke URL after the browser has started streaming the download
+        setTimeout(() => {
+            try { URL.revokeObjectURL(url); } catch (e) {}
+        }, 10000);
+
+        this.showToast("Save File Exported");
+        toastr.success(`Exported ${filename}`);
+    }
+
+    importSaveFileBrowse() {
+        const input = document.getElementById('save-file-import');
+        if (input) {
+            input.value = '';
+            input.click();
+        }
+    }
+
+    async importSaveFile(event) {
+        const input = event && event.currentTarget;
+        const file = input && input.files && input.files[0];
+        if (!file) return;
+
+        try {
+            if (file.size < 12) {
+                throw new Error('Save file is too small or corrupted.');
+            }
+
+            // Read magic (8 bytes) + header length (4 bytes LE)
+            const prefixBuf = await file.slice(0, 12).arrayBuffer();
+            const decoder = new TextDecoder();
+            const magic = decoder.decode(new Uint8Array(prefixBuf, 0, 8));
+            if (magic !== SAVE_FILE_MAGIC) {
+                throw new Error('Not a valid DOS Webstation (.dws) save file.');
+            }
+
+            const headerLen = new DataView(prefixBuf).getUint32(8, true);
+            if (headerLen === 0 || 12 + headerLen > file.size) {
+                throw new Error('Invalid save file header length.');
+            }
+
+            const headerBuf = await file.slice(12, 12 + headerLen).arrayBuffer();
+            const header = JSON.parse(decoder.decode(new Uint8Array(headerBuf)));
+
+            if (!header || header.version !== SAVE_PAIR_VERSION || !header.hasState) {
+                throw new Error('Unsupported or incomplete save file version.');
+            }
+
+            const expectedSize = 12 + headerLen + header.stateSize + header.diskSize;
+            if (file.size !== expectedSize) {
+                throw new Error('Save file size mismatch — file may be truncated or corrupted.');
+            }
+
+            const currentKey = this.getStorageKeyBase();
+            if (header.gameKey && currentKey && header.gameKey !== currentKey && currentKey !== 'win95') {
+                const proceed = window.confirm(
+                    `This save file is for "${header.gameKey}", but "${currentKey}" is loaded. Load it anyway?`
+                );
+                if (!proceed) return;
+            }
+
+            toastr.info('Importing save file...');
+
+            const stateOffset = 12 + headerLen;
+            const diskOffset = stateOffset + header.stateSize;
+
+            let stateBytes = new Uint8Array(await file.slice(stateOffset, diskOffset).arrayBuffer());
+            let diskBytes = new Uint8Array(await file.slice(diskOffset, diskOffset + header.diskSize).arrayBuffer());
+
+            const imgName = '/' + this.base_name + '.img';
+            Module.FS.writeFile(imgName, diskBytes);
+            Module.FS.writeFile('/save/1.sav', stateBytes);
+
+            // Also persist the imported pair locally to IndexedDB for this machine
+            this.saveStateAndDiskAtomic(stateBytes);
+
+            stateBytes = null;
+            diskBytes = null;
+
+            this._audioNeedsResync = true;
+            Module._neil_unserialize();
+            this.showToast("Save File Loaded");
+            toastr.success(`Loaded save file (${header.gameKey})`);
+        } catch (err) {
+            console.error('Failed to import save file:', err);
+            toastr.error(err && err.message ? err.message : 'Failed to import save file.');
+        } finally {
+            if (input) {
+                try { input.value = ''; } catch (e) {}
+            }
+        }
+    }
+
     //when it returns from emscripten
     SaveStateEvent()
     {
         console.log('js savestate event');
         let compressed = this.readMemfsFileZeroCopy('/save/1.sav'); //view of Uint8Array in MEMFS
         
+        if (this._pendingExportSaveFile)
+        {
+            this._pendingExportSaveFile = false;
+            myClass.downloadSaveFileBundle(compressed);
+            return;
+        }
+
         if (!myClass.rivetsData.loggedIn)
         {
             myClass.saveStateAndDiskAtomic(compressed);

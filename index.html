@@ -238,6 +238,8 @@
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.saveDrive()" rv-if="data.loggedIn | ev '==false'">Save Drive</button>
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.saveStateLocal()" rv-if="data.loggedIn | ev '==false'">Save State</button>
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.loadStateLocal()" rv-if="data.loggedIn | ev '==false'" rv-disabled="data.noLocalSave">Load State</button>
+                <button class="btn btn-primary mt-2 mb-2" onclick="myApp.exportSaveFile()">Export Save</button>
+                <button class="btn btn-primary mt-2 mb-2" onclick="myApp.importSaveFileBrowse()">Import Save</button>
                 <div style="display: inline;">
                     <button type="button" class="btn btn-primary dropdown-toggle" onkeydown="myApp.dropdownKeyDown(event)"
                         data-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
@@ -310,6 +312,7 @@
 
 
             <input id="file-import" type="file" multiple />
+            <input id="save-file-import" type="file" accept=".dws" />
 
     </div>
 
