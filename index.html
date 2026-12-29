@@ -236,6 +236,8 @@
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.speedUp()" rv-if="data.loggedIn | ev '==true'">Speed Up</button>
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.fullscreen()">Fullscreen</button>
                 <button class="btn btn-primary mt-2 mb-2" onclick="myApp.saveDrive()" rv-if="data.loggedIn | ev '==false'">Save Drive</button>
+                <button class="btn btn-primary mt-2 mb-2" onclick="myApp.saveStateLocal()" rv-if="data.loggedIn | ev '==false'">Save State</button>
+                <button class="btn btn-primary mt-2 mb-2" onclick="myApp.loadStateLocal()" rv-if="data.loggedIn | ev '==false'" rv-disabled="data.noLocalSave">Load State</button>
                 <div style="display: inline;">
                     <button type="button" class="btn btn-primary dropdown-toggle" onkeydown="myApp.dropdownKeyDown(event)"
                         data-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
@@ -683,6 +685,11 @@ async function launchSelectedGame() {
         return;
     }
 
+    // Unlock AudioContext immediately inside the click user gesture
+    if (typeof myApp !== 'undefined' && typeof myApp.initAudio === 'function') {
+        myApp.initAudio();
+    }
+
     try {
         // Show progress bar
         progressContainer.style.display = 'block';
@@ -713,8 +720,9 @@ async function launchSelectedGame() {
             }
         }
 
-        // Combine chunks into a single blob
+        // Combine chunks into a single blob and immediately release chunk references
         const blob = new Blob(chunks);
+        chunks.length = 0;
         const filename = url.split('/').pop();
         const file = new File([blob], filename);
 

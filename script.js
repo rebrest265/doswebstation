@@ -1,10 +1,15 @@
-var AUDIOBUFFSIZE = 1024;
+var AUDIOBUFFSIZE = 2048;
+var AUDIO_RING_SIZE = 64000;
+var AUDIO_PREBUFFER_SAMPLES = 4096; // ~42ms stereo (2048 frames)
+var AUDIO_MAX_DRIFT_SAMPLES = 48000; // ~500ms stereo before resync
+var SAVE_PAIR_VERSION = 1;
 
 const SaveTypes = {
 	Savestate: "savestate",
 	Disk: "disk",
 	ISO: "iso",
 	BaseImage: "baseimage",
+	Pair: "pair",
 }
 
 
@@ -12,10 +17,28 @@ class MyClass {
     constructor() {
         this.canvas = document.getElementById('canvas');
         this.ctx = this.canvas.getContext('2d');
+        this.frameWidth = 640;
+        this.frameHeight = 480;
 		this.rgbaDestination = new Uint8ClampedArray(640 * 480 * 4);
+		this.rgbaDestination32 = new Uint32Array(this.rgbaDestination.buffer);
+		this.imageData = new ImageData(this.rgbaDestination, 640, 480);
+		this._cachedRgbSource = null;
+		this._cachedRgbPointer = -1;
+		this._cachedRgbSize = -1;
+		this._cachedHeapBuffer = null;
         this.showFPS = true;
         this.onscreenKeyboard = false;
         this.lastHeapLength = 0;
+        this.rafId = null;
+        this.isSaving = false;
+        this.isCleanedUp = false;
+        this._canvasClickBound = null;
+        this._audioResumeBound = null;
+        this._visibilityChangeBound = null;
+        this._audioNeedsResync = false;
+        this._lastAudioSampleL = 0;
+        this._lastAudioSampleR = 0;
+        this.dbListPairs = [];
         this.rom_name = '';
         this.rom_size = 0;
         this.iosMode = false;
@@ -48,7 +71,7 @@ class MyClass {
         this.noCloudSave = true;
         this.dosSaveStates = [];
         this.allSaveStates = [];
-        this.baseHardDrive = new Uint8Array();
+        this.baseHardDrive = null;
         this.compareCount = 0;
         this.doIntegrityCheck = false;
         this.showLoadAndSavestate = false;
@@ -330,15 +353,24 @@ class MyClass {
         this.rivetsData.inputController.setupGamePad();
 
         //start raf loop
-        this.onAnimationFrame();
+        this.isCleanedUp = false;
+        if (this.rafId === null) {
+            this.onAnimationFrame();
+        }
     }
         
     onAnimationFrame() {
+        if (myClass.isCleanedUp) {
+            myClass.rafId = null;
+            return;
+        }
 
-        window.requestAnimationFrame(myClass.onAnimationFrame);
+        myClass.rafId = window.requestAnimationFrame(myClass.onAnimationFrame);
 
-        myClass.rivetsData.inputController.processGamepad();
-        myClass.rivetsData.inputController.updateControls();
+        if (myClass.rivetsData.inputController) {
+            myClass.rivetsData.inputController.processGamepad();
+            myClass.rivetsData.inputController.updateControls();
+        }
     }
 
     processPrintStatement(text) {
@@ -633,21 +665,84 @@ class MyClass {
         }
     }
 
+    getStorageKeyBase() {
+        if (this.base_name && this.base_name !== 'blank') {
+            return this.base_name;
+        }
+        return 'win95';
+    }
+
+    hasSavedDiskForCurrentGame() {
+        const key = this.getStorageKeyBase() + '.disk';
+        return this.rivetsData.dblistDisks.includes(key) ||
+               this.rivetsData.dblistDisks.includes('win95.disk');
+    }
+
+    getSavedDiskKey() {
+        const gameKey = this.getStorageKeyBase() + '.disk';
+        if (this.rivetsData.dblistDisks.includes(gameKey)) {
+            return gameKey;
+        }
+        if (this.rivetsData.dblistDisks.includes('win95.disk')) {
+            return 'win95.disk';
+        }
+        return gameKey;
+    }
+
+    readMemfsFileZeroCopy(path) {
+        try {
+            const lookup = Module.FS.lookupPath(path, { follow: true });
+            const node = lookup && lookup.node;
+            if (node && node.contents && typeof node.usedBytes === 'number') {
+                return node.contents.subarray(0, node.usedBytes);
+            }
+        } catch (err) {
+            // Fall through to standard readFile
+        }
+        return Module.FS.readFile(path);
+    }
+
+    handleStorageError(err, actionLabel) {
+        const name = (err && err.name) ? err.name : '';
+        const msg = (err && err.message) ? err.message : '';
+        console.error(`Storage error (${actionLabel}):`, err);
+        if (name === 'QuotaExceededError' || msg.toLowerCase().includes('quota')) {
+            toastr.error(`Storage full: could not ${actionLabel}. Clear old saves or free browser storage.`);
+        } else {
+            toastr.error(`Error trying to ${actionLabel}.`);
+        }
+    }
+
     checkIfImgMakeNeeded(files)
     {
         let hasImgFile = false;
+        let firstZipBase = '';
 
         for(let i = 0; i < files.length; i++)
         {
-            if (files[i].name.toLocaleLowerCase().endsWith('img'))
+            const lower = files[i].name.toLocaleLowerCase();
+            if (lower.endsWith('img'))
             {
                 hasImgFile = true;
             }
+            if (!firstZipBase && (lower.endsWith('.zip') || lower.endsWith('.7z') || lower.endsWith('.iso')))
+            {
+                const dot = files[i].name.lastIndexOf('.');
+                firstZipBase = dot > 0 ? files[i].name.substr(0, dot) : files[i].name;
+            }
         }
 
-        if (!hasImgFile && !myClass.rivetsData.settings.DEFAULTIMG)
+        const expectedDiskKey = firstZipBase ? (firstZipBase + '.disk') : '';
+        const hasExistingDisk = (expectedDiskKey && this.rivetsData.dblistDisks.includes(expectedDiskKey)) ||
+                                this.rivetsData.dblistDisks.includes('win95.disk');
+
+        if (!hasImgFile && !myClass.rivetsData.settings.DEFAULTIMG && !hasExistingDisk)
         {
             myClass.rivetsData.initialInstallation = true;
+        }
+        else if (hasExistingDisk)
+        {
+            myClass.rivetsData.initialInstallation = false;
         }
     }
 
@@ -669,6 +764,7 @@ class MyClass {
         }
 
         var file = event.currentTarget.files[0];
+        if (!file) return;
         myClass.rom_name = file.name;
         myClass.extractBaseName();
 
@@ -680,9 +776,18 @@ class MyClass {
         reader.onload = function (e) {
             console.log('finished loading');
             var byteArray = new Uint8Array(this.result);
+            event.target && (event.target.value = '');
             myClass.LoadEmulator(byteArray);
-        }
+        };
+        reader.onerror = function () {
+            console.error('Failed to read ROM file');
+            toastr.error('Failed to read selected file');
+        };
         reader.readAsArrayBuffer(file);
+        // Reset file input so the File reference can be released after reading
+        try {
+            event.currentTarget.value = '';
+        } catch (err) {}
     }
 
     async parseMultipleFiles()
@@ -822,7 +927,11 @@ class MyClass {
             {
                 if (this.rom_name.toLocaleLowerCase().endsWith('.img'))
                 {
-                    this.baseHardDrive = byteArray;
+                    if (this.rivetsData.hasCloud) {
+                        this.baseHardDrive = byteArray;
+                    } else {
+                        this.baseHardDrive = null;
+                    }
                     let finalByteArray = await this.loadHardDriveDiffs(byteArray);
                     Module.FS.writeFile('/' + this.base_name + '.img',finalByteArray);
                 }
@@ -852,7 +961,7 @@ class MyClass {
             else if (this.rivetsData.initialInstallation || !this.rivetsData.loggedIn)
             {
 
-                if (this.rivetsData.dblistDisks.length == 0)
+                if (!this.hasSavedDiskForCurrentGame())
                 {
                     if (this.rivetsData.settings.DEFAULTIMG)
                     {
@@ -860,7 +969,7 @@ class MyClass {
                     }
                     else
                     {
-                        //this means it is their initial windows installation
+                        //this means it is their initial installation
                         this.img_loaded = true;
                         this.rivetsData.initialInstallation = true;
                         this.LoadEmulator();
@@ -868,7 +977,8 @@ class MyClass {
                 }
                 else
                 {
-                    //load their disk
+                    //load their existing saved disk for this game (never overwrite with imgmake/xcopy)
+                    this.rivetsData.initialInstallation = false;
                     this.loadFromDatabase(SaveTypes.Disk);
                 }
 
@@ -883,8 +993,8 @@ class MyClass {
         }
         if (this.img_loaded == false)
         {
-            //this will be the base hard drive for applying diffs
-            this.baseHardDrive = byteArray;
+            //this will be the base hard drive for applying diffs (only needed in cloud mode)
+            this.baseHardDrive = this.rivetsData.hasCloud ? byteArray : null;
 
             let finalByteArray = await this.loadHardDriveDiffs(byteArray);
             Module.FS.writeFile('/' + this.base_name + '.img',finalByteArray);
@@ -1013,11 +1123,11 @@ class MyClass {
         {
             let sanitized = this.sanitizeName(this.rom_name);
 
+            // When booting with an existing saved disk, do NOT XCOPY the original zip
+            // over C:\<sanitized>, otherwise in-game saves would be overwritten.
             responseText = responseText.replace('[autoexec]',
                 '[autoexec]\r\nimgmount c \"' + this.base_name +
-                '.img\"\r\nmount d \"' + this.rom_name +
-                '\"\r\nXCOPY D:\ C:\\' + sanitized + ' /I /E\r\n' +
-                'mount -u d\r\n' + multiFileScript + 'boot c:');
+                '.img\"\r\n' + multiFileScript + 'boot c:');
             this.winNotFoundCommands = 'cd ' + sanitized + '\r\n';
         }
         else
@@ -1202,35 +1312,128 @@ class MyClass {
         if (!this.audioInited)
         {
             this.audioInited = true;
-            this.audioContext = new AudioContext({
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            this.audioContext = new AudioCtx({
                 latencyHint: 'interactive',
                 sampleRate: 48000,
             });
             this.gainNode = this.audioContext.createGain();
             this.gainNode.gain.value = 1;
             this.gainNode.connect(this.audioContext.destination);
-    
-            //point at where the emulator is storing the audio buffer
-            this.audioBufferResampled = new Int16Array(Module.HEAP16.buffer,Module._neilGetSoundBufferResampledAddress(),64000);
-    
+
             this.audioWritePosition = 0;
             this.audioReadPosition = 0;
             this.audioBackOffCounter = 0;
-    
-    
+            this._lastAudioSampleL = 0;
+            this._lastAudioSampleR = 0;
+            this._audioNeedsResync = true;
+            this.audioBufferResampled = null;
+
+            if (typeof Module !== 'undefined' && Module._neilGetSoundBufferResampledAddress) {
+                this._refreshAudioBufferView();
+            }
+
             this.pcmPlayer = this.audioContext.createScriptProcessor(AUDIOBUFFSIZE, 2, 2);
             this.pcmPlayer.onaudioprocess = this.AudioProcessRecurring.bind(this);
             this.pcmPlayer.connect(this.gainNode);
+
+            this._setupAudioLifecycleListeners();
+        }
+        else if (this.audioContext && this.audioContext.state === 'suspended')
+        {
+            this._resumeAudioContext();
         }
 
+    }
+
+    _refreshAudioBufferView() {
+        if (typeof Module === 'undefined' || !Module._neilGetSoundBufferResampledAddress || !Module.HEAP16) {
+            return false;
+        }
+        const heapBuffer = Module.HEAP16.buffer;
+        if (!this.audioBufferResampled || this.audioBufferResampled.buffer !== heapBuffer) {
+            const addr = Module._neilGetSoundBufferResampledAddress();
+            if (!addr) return false;
+            this.audioBufferResampled = new Int16Array(heapBuffer, addr, AUDIO_RING_SIZE);
+            this.lastHeapLength = Module.HEAPU8 ? Module.HEAPU8.length : 0;
+        }
+        return true;
+    }
+
+    _resumeAudioContext() {
+        if (!this.audioContext || this.audioContext.state !== 'suspended') return;
+        this.audioContext.resume().then(() => {
+            this._audioNeedsResync = true;
+        }).catch(() => {});
+    }
+
+    _setupAudioLifecycleListeners() {
+        if (!this._audioResumeBound) {
+            this._audioResumeBound = () => {
+                if (this.audioContext && this.audioContext.state === 'suspended' && !document.hidden) {
+                    this._resumeAudioContext();
+                }
+            };
+            ['pointerdown', 'keydown', 'touchstart'].forEach(evt => {
+                document.addEventListener(evt, this._audioResumeBound, { passive: true });
+            });
+        }
+        if (!this._visibilityChangeBound) {
+            this._visibilityChangeBound = () => {
+                if (document.hidden) {
+                    this._audioNeedsResync = true;
+                } else {
+                    this._audioNeedsResync = true;
+                    this._resumeAudioContext();
+                }
+            };
+            document.addEventListener('visibilitychange', this._visibilityChangeBound);
+        }
+    }
+
+    destroyAudio() {
+        if (this._audioResumeBound) {
+            ['pointerdown', 'keydown', 'touchstart'].forEach(evt => {
+                document.removeEventListener(evt, this._audioResumeBound);
+            });
+            this._audioResumeBound = null;
+        }
+        if (this._visibilityChangeBound) {
+            document.removeEventListener('visibilitychange', this._visibilityChangeBound);
+            this._visibilityChangeBound = null;
+        }
+        if (this.pcmPlayer) {
+            this.pcmPlayer.onaudioprocess = null;
+            try { this.pcmPlayer.disconnect(); } catch (e) {}
+            this.pcmPlayer = null;
+        }
+        if (this.gainNode) {
+            try { this.gainNode.disconnect(); } catch (e) {}
+            this.gainNode = null;
+        }
+        if (this.audioContext) {
+            const ctx = this.audioContext;
+            this.audioContext = null;
+            try { ctx.close(); } catch (e) {}
+        }
+        this.audioBufferResampled = null;
+        this.audioInited = false;
     }
 
 	//this method keeps getting called when it needs more audio
     //data to play so we just keep streaming it from the emulator
     AudioProcessRecurring(audioProcessingEvent){
 
-        if (this.beforeEmulatorStarted)
+        let outputBuffer = audioProcessingEvent.outputBuffer;
+        let outputData1 = outputBuffer.getChannelData(0);
+        let outputData2 = outputBuffer.getChannelData(1);
+
+        if (this.beforeEmulatorStarted || this.isCleanedUp || !this._refreshAudioBufferView())
         {
+            outputData1.fill(0);
+            outputData2.fill(0);
+            this._lastAudioSampleL = 0;
+            this._lastAudioSampleR = 0;
             return;
         }
 
@@ -1239,61 +1442,58 @@ class MyClass {
             this.tickAutoKeyboard();
         }
 
-        let heaplength = Module.HEAPU8.length;
-        if (this.lastHeapLength != heaplength)
-        {
-            console.log('recreating audio buffer');
-            this.audioBufferResampled = new Int16Array(Module.HEAP16.buffer,Module._neilGetSoundBufferResampledAddress(),64000);
-            this.lastHeapLength = heaplength;
+        let writePos = Module._neilGetAudioWritePosition();
+        if (writePos < 0 || writePos >= AUDIO_RING_SIZE || (writePos & 1) !== 0) {
+            writePos = 0;
+        }
+        this.audioWritePosition = writePos;
+
+        if (this.audioReadPosition < 0 || this.audioReadPosition >= AUDIO_RING_SIZE || (this.audioReadPosition & 1) !== 0) {
+            this.audioReadPosition = writePos;
         }
 
-        var sampleRate = audioProcessingEvent.outputBuffer.sampleRate;
-        let outputBuffer = audioProcessingEvent.outputBuffer;
-        let outputData1 = outputBuffer.getChannelData(0);
-        let outputData2 = outputBuffer.getChannelData(1);
+        // O(1) available samples in ring buffer
+        let available = (writePos - this.audioReadPosition + AUDIO_RING_SIZE) % AUDIO_RING_SIZE;
 
-        this.audioWritePosition = Module._neilGetAudioWritePosition();
+        // Resync on startup, after tab blur/refocus, or if drift grows too large
+        if (this._audioNeedsResync || available > AUDIO_MAX_DRIFT_SAMPLES) {
+            const targetLag = Math.min(available, AUDIO_PREBUFFER_SAMPLES) & ~1;
+            this.audioReadPosition = (writePos - targetLag + AUDIO_RING_SIZE) % AUDIO_RING_SIZE;
+            this._audioNeedsResync = false;
+        }
 
+        const bufferLen = outputData1.length;
+        const ring = this.audioBufferResampled;
+        let readPos = this.audioReadPosition;
+        let lastL = this._lastAudioSampleL;
+        let lastR = this._lastAudioSampleR;
 
         //the bytes are arranged L,R,L,R,etc.... for each speaker
-        for (let sample = 0; sample < AUDIOBUFFSIZE; sample++) {
+        for (let sample = 0; sample < bufferLen; sample++) {
 
-            if (this.audioWritePosition != this.audioReadPosition) {
-                outputData1[sample] = (this.audioBufferResampled[this.audioReadPosition] / 32768);
-                outputData2[sample] = (this.audioBufferResampled[this.audioReadPosition + 1] / 32768);
+            if (writePos !== readPos) {
+                lastL = ring[readPos] / 32768;
+                lastR = ring[readPos + 1] / 32768;
+                outputData1[sample] = lastL;
+                outputData2[sample] = lastR;
 
-                this.audioReadPosition += 2;
-
-                //wrap back around within the ring buffer
-                if (this.audioReadPosition == 64000) {
-                    this.audioReadPosition = 0;
+                readPos += 2;
+                if (readPos >= AUDIO_RING_SIZE) {
+                    readPos = 0;
                 }
             }
             else {
-                //if there's nothing to play then just play silence
-                outputData1[sample] = 0;
-                outputData2[sample] = 0;
-            }
-
-        }
-
-        //calculate remaining audio in buffer
-        let audioBufferRemaining = 0;
-        let readPositionTemp = this.audioReadPosition;
-        let writePositionTemp = this.audioWritePosition;
-        for(let i = 0; i < 64000; i++)
-        {
-            if (readPositionTemp != writePositionTemp)
-            {
-                readPositionTemp += 2;
-                audioBufferRemaining += 2;
-
-                if (readPositionTemp == 64000) {
-                    readPositionTemp = 0;
-                }
+                // Smooth fade-out on underrun to avoid clicks/pops
+                lastL *= 0.9;
+                lastR *= 0.9;
+                outputData1[sample] = lastL;
+                outputData2[sample] = lastR;
             }
         }
 
+        this.audioReadPosition = readPos;
+        this._lastAudioSampleL = lastL;
+        this._lastAudioSampleR = lastR;
     }
 
     countFPS(){
@@ -1348,9 +1548,16 @@ class MyClass {
         }
         if (cleanPath.endsWith('.zip'))
         {
-            if (!myClass.rivetsData.settings.DEFAULTIMG)
+            const zipBase = cleanPath.substr(0, cleanPath.lastIndexOf('.'));
+            const hasSaved = myClass.rivetsData.dblistDisks.includes(zipBase + '.disk') ||
+                             myClass.rivetsData.dblistDisks.includes('win95.disk');
+            if (!myClass.rivetsData.settings.DEFAULTIMG && !hasSaved)
             {
                 myClass.rivetsData.initialInstallation = true;
+            }
+            else if (hasSaved)
+            {
+                myClass.rivetsData.initialInstallation = false;
             }
         }
 
@@ -1410,7 +1617,42 @@ class MyClass {
 
     
     newRom(){
+        this.cleanup();
         location.reload();
+    }
+
+    cleanup() {
+        if (this.isCleanedUp) return;
+        this.isCleanedUp = true;
+
+        if (this.rafId !== null) {
+            window.cancelAnimationFrame(this.rafId);
+            this.rafId = null;
+        }
+
+        this.destroyAudio();
+
+        if (this._canvasClickBound) {
+            const canvas = document.getElementById('canvas');
+            if (canvas) {
+                canvas.removeEventListener("click", this._canvasClickBound);
+            }
+            this._canvasClickBound = null;
+        }
+
+        if (this.rivetsData && this.rivetsData.inputController && typeof this.rivetsData.inputController.destroy === 'function') {
+            this.rivetsData.inputController.destroy();
+        }
+
+        // Release large retained buffers
+        this.baseHardDrive = null;
+        this.arrayChunks = null;
+        this.multiFiles = null;
+        this._cachedRgbSource = null;
+        this._cachedHeapBuffer = null;
+        this.rgbaDestination = null;
+        this.rgbaDestination32 = null;
+        this.imageData = null;
     }
 
     onError(message){
@@ -1481,8 +1723,88 @@ class MyClass {
 
     saveDrive()
     {
-        let bytes = Module.FS.readFile('/' + this.base_name + '.img'); //this is a Uint8Array
-        this.saveToDatabase(bytes, SaveTypes.Disk);
+        if (this.isSaving) {
+            toastr.info('Save already in progress...');
+            return;
+        }
+        if (typeof window.indexedDB === 'undefined') {
+            toastr.error('IndexedDB not available in this browser');
+            return;
+        }
+        const imgPath = '/' + this.base_name + '.img';
+        let bytes;
+        try {
+            bytes = this.readMemfsFileZeroCopy(imgPath);
+        } catch (err) {
+            console.error('Failed to read virtual disk:', imgPath, err);
+            toastr.error('Could not read virtual hard drive to save');
+            return;
+        }
+
+        const keyBase = this.getStorageKeyBase();
+        const diskKey = keyBase + '.disk';
+        const pairKey = keyBase + '.pair';
+        const diskSize = bytes.byteLength;
+
+        this.isSaving = true;
+        toastr.info('Saving Hard Drive...');
+
+        const request = indexedDB.open('DOSWASMXDB');
+        request.onerror = (ev) => {
+            this.isSaving = false;
+            this.handleStorageError(ev.target.error, 'open database');
+        };
+        request.onsuccess = (ev) => {
+            const db = ev.target.result;
+            let transaction;
+            try {
+                transaction = db.transaction("DOSWASMXSTATES", "readwrite");
+                const store = transaction.objectStore("DOSWASMXSTATES");
+
+                // Save disk and mark any previously paired savestate as superseded
+                // so a mismatched old state cannot be loaded onto a newer disk.
+                const meta = {
+                    version: SAVE_PAIR_VERSION,
+                    gameKey: keyBase,
+                    timestamp: Date.now(),
+                    hasState: false,
+                    stateSize: 0,
+                    diskSize: diskSize,
+                };
+                store.put(bytes, diskKey);
+                store.put(meta, pairKey);
+                bytes = null;
+            } catch (err) {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(err, 'save hard drive');
+                return;
+            }
+
+            transaction.oncomplete = () => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                if (!this.rivetsData.dblistDisks.includes(diskKey)) {
+                    this.rivetsData.dblistDisks.push(diskKey);
+                }
+                if (!this.dbListPairs.includes(pairKey)) {
+                    this.dbListPairs.push(pairKey);
+                }
+                this.rivetsData.noLocalSave = true;
+                this.showToast("Hard Drive Saved");
+                toastr.success('Hard Drive Saved');
+            };
+            transaction.onabort = (event) => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(event.target.error || transaction.error, 'save hard drive');
+            };
+            transaction.onerror = (event) => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(event.target.error || transaction.error, 'save hard drive');
+            };
+        };
     }
 
     readFromLocalStorage(localStorageName, name){
@@ -1546,9 +1868,15 @@ class MyClass {
             };
         }
 
+        request.onerror = function (ev) {
+            console.error('Error opening IndexedDB', ev.target.error);
+            myClass.initCount++;
+            myClass.finishInitialization();
+        };
+
         request.onsuccess = function (ev) {
             var db = ev.target.result;
-            var romStore = db.transaction("DOSWASMXSTATES", "readwrite").objectStore("DOSWASMXSTATES");
+            var romStore = db.transaction("DOSWASMXSTATES", "readonly").objectStore("DOSWASMXSTATES");
             try {
                 //rewrote using cursor instead of getAllKeys
                 //for compatibility with MS EDGE
@@ -1572,17 +1900,25 @@ class MyClass {
                         {
                             myClass.dblistBaseImages.push(rom);
                         }
+                        if (rom.endsWith('.pair'))
+                        {
+                            myClass.dbListPairs.push(rom);
+                        }
                         cursor.continue();
                     }
                     else {
+                        try { db.close(); } catch (e) {}
                         myClass.initCount++;
                         myClass.finishInitialization();
                     }
                 }
 
             } catch (error) {
+                try { db.close(); } catch (e) {}
                 console.log('error reading keys');
                 console.log(error);
+                myClass.initCount++;
+                myClass.finishInitialization();
             }
 
         }
@@ -1590,18 +1926,39 @@ class MyClass {
     }
 
     findSavestateInDatabase() {
+        const keyBase = this.getStorageKeyBase();
+        const pairKey = keyBase + '.pair';
+        const stateKey = keyBase + '.savestate';
 
-        let imgKey = myClass.base_name;
-        if (!myClass.rivetsData.loggedIn) imgKey = 'win95';
-        imgKey += + '.savestate';
+        if (!this.dbListPairs.includes(pairKey) && !this.dblistSavestates.includes(stateKey)) {
+            this.rivetsData.noLocalSave = true;
+            return;
+        }
 
-        myClass.dblistSavestates.forEach(save => {
-            if (save == imgKey)
-            {
-                console.log('found savestate in indexedDB');
-                myClass.rivetsData.noLocalSave = false;
-            }
-        });
+        if (typeof window.indexedDB === 'undefined') {
+            return;
+        }
+
+        const request = indexedDB.open('DOSWASMXDB');
+        request.onsuccess = (ev) => {
+            const db = ev.target.result;
+            const tx = db.transaction("DOSWASMXSTATES", "readonly");
+            const store = tx.objectStore("DOSWASMXSTATES");
+            const pairReq = store.get(pairKey);
+            pairReq.onsuccess = () => {
+                const meta = pairReq.result;
+                if (meta && meta.version === SAVE_PAIR_VERSION && meta.gameKey === keyBase && meta.hasState) {
+                    console.log('found valid paired savestate in indexedDB:', pairKey);
+                    this.rivetsData.noLocalSave = false;
+                } else {
+                    this.rivetsData.noLocalSave = true;
+                }
+                try { db.close(); } catch (e) {}
+            };
+            pairReq.onerror = () => {
+                try { db.close(); } catch (e) {}
+            };
+        };
     }
 
     
@@ -1613,20 +1970,23 @@ class MyClass {
      */
     saveToDatabase(data, saveType) {
 
-        if (!window["indexedDB"]==undefined){
+        if (typeof window["indexedDB"] === "undefined"){
             console.log('indexedDB not available');
+            toastr.error('IndexedDB not available');
             return;
         }
         
         console.log('save to database called: ', data.length);
 
         var request = indexedDB.open('DOSWASMXDB');
+        request.onerror = function (ev) {
+            myClass.handleStorageError(ev.target.error, 'open database');
+        };
         request.onsuccess = function (ev) {
             var db = ev.target.result;
             var transaction = db.transaction("DOSWASMXSTATES", "readwrite");
             var romStore = transaction.objectStore("DOSWASMXSTATES");
-            let imgKey = myClass.base_name;
-            if (!myClass.rivetsData.loggedIn) imgKey = 'win95';
+            let imgKey = myClass.getStorageKeyBase();
 
             if (saveType == SaveTypes.Savestate)
             {
@@ -1648,18 +2008,20 @@ class MyClass {
             var addRequest = romStore.put(data, imgKey);
             addRequest.onsuccess = function (event) {
                 console.log('data onsuccess');
-                //these take a long time so we want to let the user know
                 if (saveType != SaveTypes.Savestate)
                 {
                     toastr.info('Please Wait...');   
                 }
             };
             addRequest.onerror = function (event) {
-                toastr.error('Error Saving Data');
-                console.log('error adding data');
-                console.log(event);
+                myClass.handleStorageError(event.target.error, 'save data');
+            };
+            transaction.onabort = function (event) {
+                try { db.close(); } catch (e) {}
+                myClass.handleStorageError(event.target.error || transaction.error, 'save data');
             };
             transaction.oncomplete = function(event) {
+                try { db.close(); } catch (e) {}
                 console.log('transaction completed');
                 if (saveType == SaveTypes.Savestate)
                 {
@@ -1668,6 +2030,9 @@ class MyClass {
                 }
                 if (saveType == SaveTypes.Disk)
                 {
+                    if (!myClass.rivetsData.dblistDisks.includes(imgKey)) {
+                        myClass.rivetsData.dblistDisks.push(imgKey);
+                    }
                     myClass.showToast("Hard Drive Saved")
                     toastr.info('Hard Drive Saved');
                 }
@@ -1690,6 +2055,173 @@ class MyClass {
         }
     }
 
+    /**
+     * Atomically save BOTH the emulator state and the virtual hard drive
+     * along with a versioned manifest in a single IndexedDB transaction.
+     */
+    saveStateAndDiskAtomic(stateBytes) {
+        if (this.isSaving) {
+            toastr.info('Save already in progress...');
+            return;
+        }
+        if (typeof window["indexedDB"] === "undefined") {
+            toastr.error('IndexedDB not available in this browser');
+            return;
+        }
+
+        const keyBase = this.getStorageKeyBase();
+        const stateKey = keyBase + '.savestate';
+        const diskKey = keyBase + '.disk';
+        const pairKey = keyBase + '.pair';
+        const imgPath = '/' + this.base_name + '.img';
+
+        let diskBytes;
+        try {
+            diskBytes = this.readMemfsFileZeroCopy(imgPath);
+        } catch (err) {
+            console.error('Failed to read virtual disk for atomic save:', imgPath, err);
+            toastr.error('Could not read virtual hard drive for state save');
+            return;
+        }
+
+        const meta = {
+            version: SAVE_PAIR_VERSION,
+            gameKey: keyBase,
+            timestamp: Date.now(),
+            hasState: true,
+            stateSize: stateBytes.byteLength,
+            diskSize: diskBytes.byteLength,
+        };
+
+        this.isSaving = true;
+        toastr.info('Saving State & Hard Drive...');
+
+        const request = indexedDB.open('DOSWASMXDB');
+        request.onerror = (ev) => {
+            this.isSaving = false;
+            this.handleStorageError(ev.target.error, 'open database');
+        };
+        request.onsuccess = (ev) => {
+            const db = ev.target.result;
+            let transaction;
+            try {
+                transaction = db.transaction("DOSWASMXSTATES", "readwrite");
+                const store = transaction.objectStore("DOSWASMXSTATES");
+                store.put(stateBytes, stateKey);
+                store.put(diskBytes, diskKey);
+                store.put(meta, pairKey);
+                stateBytes = null;
+                diskBytes = null;
+            } catch (err) {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(err, 'save state and hard drive');
+                return;
+            }
+
+            transaction.oncomplete = () => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                if (!this.dblistSavestates.includes(stateKey)) {
+                    this.dblistSavestates.push(stateKey);
+                }
+                if (!this.rivetsData.dblistDisks.includes(diskKey)) {
+                    this.rivetsData.dblistDisks.push(diskKey);
+                }
+                if (!this.dbListPairs.includes(pairKey)) {
+                    this.dbListPairs.push(pairKey);
+                }
+                this.rivetsData.noLocalSave = false;
+                this.showToast("State + Drive Saved");
+                toastr.success('State and Hard Drive Saved');
+            };
+            transaction.onabort = (event) => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(event.target.error || transaction.error, 'save state and hard drive');
+            };
+            transaction.onerror = (event) => {
+                this.isSaving = false;
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(event.target.error || transaction.error, 'save state and hard drive');
+            };
+        };
+    }
+
+    /**
+     * Atomically load BOTH the emulator state and the virtual hard drive,
+     * verifying version and size consistency before unserializing.
+     */
+    loadStateAndDiskAtomic() {
+        if (typeof window["indexedDB"] === "undefined") {
+            toastr.error('IndexedDB not available in this browser');
+            return;
+        }
+
+        const keyBase = this.getStorageKeyBase();
+        const stateKey = keyBase + '.savestate';
+        const diskKey = keyBase + '.disk';
+        const pairKey = keyBase + '.pair';
+
+        const request = indexedDB.open('DOSWASMXDB');
+        request.onerror = (ev) => {
+            this.handleStorageError(ev.target.error, 'open database');
+        };
+        request.onsuccess = (ev) => {
+            const db = ev.target.result;
+            const tx = db.transaction("DOSWASMXSTATES", "readonly");
+            const store = tx.objectStore("DOSWASMXSTATES");
+
+            let meta = null;
+            let stateBytes = null;
+            let diskBytes = null;
+
+            const rMeta = store.get(pairKey);
+            const rState = store.get(stateKey);
+            const rDisk = store.get(diskKey);
+
+            rMeta.onsuccess = () => { meta = rMeta.result; };
+            rState.onsuccess = () => { stateBytes = rState.result; };
+            rDisk.onsuccess = () => { diskBytes = rDisk.result; };
+
+            tx.oncomplete = () => {
+                try { db.close(); } catch (e) {}
+
+                if (!meta || meta.version !== SAVE_PAIR_VERSION || meta.gameKey !== keyBase || !meta.hasState) {
+                    toastr.error('No matching saved state + disk pair found. Save State first.');
+                    return;
+                }
+                if (!stateBytes || !diskBytes) {
+                    toastr.error('Saved state pair is incomplete and cannot be restored safely.');
+                    return;
+                }
+                if (stateBytes.byteLength !== meta.stateSize || diskBytes.byteLength !== meta.diskSize) {
+                    toastr.error('Saved state and disk metadata mismatch — aborting restore to prevent corruption.');
+                    return;
+                }
+
+                try {
+                    const imgName = '/' + this.base_name + '.img';
+                    Module.FS.writeFile(imgName, diskBytes);
+                    Module.FS.writeFile('/save/1.sav', stateBytes);
+                    diskBytes = null;
+                    stateBytes = null;
+                    this._audioNeedsResync = true;
+                    Module._neil_unserialize();
+                    this.showToast("State + Drive Loaded");
+                    toastr.success('State and Hard Drive Loaded');
+                } catch (err) {
+                    console.error('Failed to restore state + disk pair:', err);
+                    toastr.error('Error restoring saved state and hard drive');
+                }
+            };
+            tx.onerror = (event) => {
+                try { db.close(); } catch (e) {}
+                this.handleStorageError(event.target.error || tx.error, 'load state and hard drive');
+            };
+        };
+    }
+
 
     /**
      * Description
@@ -1701,9 +2233,9 @@ class MyClass {
         var request = indexedDB.open('DOSWASMXDB');
         request.onsuccess = function (ev) {
             var db = ev.target.result;
-            var romStore = db.transaction("DOSWASMXSTATES", "readwrite").objectStore("DOSWASMXSTATES");
-            let imgKey = myClass.base_name;
-            if (!myClass.rivetsData.loggedIn) imgKey = 'win95';
+            var tx = db.transaction("DOSWASMXSTATES", "readonly");
+            var romStore = tx.objectStore("DOSWASMXSTATES");
+            let imgKey = myClass.getStorageKeyBase();
 
             if (saveType == SaveTypes.Savestate)
             {
@@ -1711,7 +2243,7 @@ class MyClass {
             }
             if (saveType == SaveTypes.Disk)
             {
-                imgKey = imgKey + '.disk';
+                imgKey = myClass.getSavedDiskKey();
             }
             if (saveType == SaveTypes.ISO)
             {
@@ -1725,10 +2257,16 @@ class MyClass {
 
             var rom = romStore.get(imgKey);
             rom.onsuccess = function (event) {
+                try { db.close(); } catch (e) {}
+                if (!rom.result) {
+                    toastr.error('Saved data not found for ' + imgKey);
+                    return;
+                }
                 if (saveType == SaveTypes.Savestate)
                 {
                     let byteArray = rom.result; //Uint8Array
-                    Module.writeFile('/save/1.sav',byteArray);
+                    Module.FS.writeFile('/save/1.sav', byteArray);
+                    myClass._audioNeedsResync = true;
                     Module._neil_unserialize();
                 }
                 if (saveType == SaveTypes.Disk)
@@ -1762,6 +2300,7 @@ class MyClass {
                 }
             };
             rom.onerror = function (event) {
+                try { db.close(); } catch (e) {}
                 toastr.error('error getting rom from store');
             }
         }
@@ -1773,31 +2312,45 @@ class MyClass {
 
     clearHardDrive(){
 
-        let romToDelete = 'win95.disk';
+        const keyBase = this.getStorageKeyBase();
+        const keysToDelete = [
+            keyBase + '.disk',
+            keyBase + '.savestate',
+            keyBase + '.pair',
+            'win95.disk',
+            'win95.savestate',
+            'win95.pair',
+        ];
 
-        if (!window["indexedDB"]==undefined){
+        if (typeof window["indexedDB"] === "undefined"){
             console.log('indexedDB not available');
+            toastr.error('IndexedDB not available');
             return;
         }
         
         var request = indexedDB.open('DOSWASMXDB');
+        request.onerror = function (ev) {
+            myClass.handleStorageError(ev.target.error, 'open database');
+        };
         request.onsuccess = function (ev) {
             var db = ev.target.result;
             var transaction = db.transaction("DOSWASMXSTATES", "readwrite");
-            let request = transaction.objectStore("DOSWASMXSTATES").delete(romToDelete);
+            const store = transaction.objectStore("DOSWASMXSTATES");
+            keysToDelete.forEach(k => store.delete(k));
 
-            try {
-                // report that the data item has been deleted
-                transaction.oncomplete = function() {
-                    toastr.success('Hard Drive Deleted');
-                    $('#settingsModal').modal('hide');
-                    myClass.rivetsData.dblistDisks = [];
-                };
-
-            } catch (error) {
-                toastr.error('Error Deleting Disk');
-                console.log(error);
-            }
+            transaction.oncomplete = function() {
+                try { db.close(); } catch (e) {}
+                toastr.success('Hard Drive & Saved State Deleted');
+                $('#settingsModal').modal('hide');
+                myClass.rivetsData.dblistDisks = myClass.rivetsData.dblistDisks.filter(k => !keysToDelete.includes(k));
+                myClass.dblistSavestates = myClass.dblistSavestates.filter(k => !keysToDelete.includes(k));
+                myClass.dbListPairs = myClass.dbListPairs.filter(k => !keysToDelete.includes(k));
+                myClass.rivetsData.noLocalSave = true;
+            };
+            transaction.onerror = function(ev) {
+                try { db.close(); } catch (e) {}
+                myClass.handleStorageError(ev.target.error || transaction.error, 'delete disk');
+            };
         }
 
     }
@@ -1916,24 +2469,27 @@ class MyClass {
 
     saveStateLocal(){
         console.log('saveStateLocal');
-        this.rivetsData.noLocalSave = false;
+        if (this.isSaving) {
+            toastr.info('Save already in progress...');
+            return;
+        }
         Module._neil_serialize();
     }
 
     loadStateLocal(){
         console.log('loadStateLocal');
-        myClass.loadFromDatabase(SaveTypes.Savestate);
+        myClass.loadStateAndDiskAtomic();
     }
 
     //when it returns from emscripten
     SaveStateEvent()
     {
         console.log('js savestate event');
-        let compressed = Module.FS.readFile('/save/1.sav'); //this is a Uint8Array
+        let compressed = this.readMemfsFileZeroCopy('/save/1.sav'); //view of Uint8Array in MEMFS
         
         if (!myClass.rivetsData.loggedIn)
         {
-            myClass.saveToDatabase(compressed, SaveTypes.Savestate);
+            myClass.saveStateAndDiskAtomic(compressed);
             return;
         }
 
@@ -2165,6 +2721,9 @@ class MyClass {
 
         //compress drive
         finalArray = await this.compressArrayBuffer(finalArray.buffer);
+        // Release diff chunk references so compareHardDrive buffer can be GC'd
+        arrayChunks.length = 0;
+        this.arrayChunks = null;
 
         console.log('diffSize: ' + finalsize + ' compressedSize: ' + finalArray.length);
         
@@ -2797,8 +3356,13 @@ class MyClass {
             console.log('ems: received neil-resolution-changed', props)
 			this.frameWidth = props.width;
 			this.frameHeight = props.height;
-			// this.rgbSource = new Uint8Array(this.frameWidth * this.frameHeight * 3); 
-			this.rgbaDestination = new Uint8ClampedArray(this.frameWidth * this.frameHeight * 4); 
+			this.rgbaDestination = new Uint8ClampedArray(this.frameWidth * this.frameHeight * 4);
+			this.rgbaDestination32 = new Uint32Array(this.rgbaDestination.buffer);
+			this.imageData = new ImageData(this.rgbaDestination, this.frameWidth, this.frameHeight);
+			this._cachedRgbSource = null;
+			this._cachedRgbPointer = -1;
+			this._cachedRgbSize = -1;
+			this._cachedHeapBuffer = null;
 			this.canvas.width = this.frameWidth;
 			this.canvas.height = this.frameHeight;
 
@@ -2810,10 +3374,21 @@ class MyClass {
 		}
 		if (name=='neil-update-frame')
 		{
-            let rgbSource = new Uint8Array(
-                Module.HEAPU8.buffer,props.pointer, this.frameWidth * this.frameHeight * 4);
+			if (!this.rgbaDestination32 || !this.imageData || this.isCleanedUp) {
+				return;
+			}
+			const byteLen = this.frameWidth * this.frameHeight * 4;
+			const heapBuf = Module.HEAPU8.buffer;
+			if (!this._cachedRgbSource || this._cachedHeapBuffer !== heapBuf ||
+				this._cachedRgbPointer !== props.pointer || this._cachedRgbSize !== byteLen)
+			{
+				this._cachedHeapBuffer = heapBuf;
+				this._cachedRgbPointer = props.pointer;
+				this._cachedRgbSize = byteLen;
+				this._cachedRgbSource = new Uint32Array(heapBuf, props.pointer, this.frameWidth * this.frameHeight);
+			}
 
-			myClass.updateCanvas(rgbSource);
+			myClass.updateCanvas(this._cachedRgbSource);
 			return;
 		}
 		// console.log(name, props);
@@ -2821,17 +3396,18 @@ class MyClass {
 
     Run()
 	{
-        //create some directories we will need
-        Module.FS.mkdir('/uploaded');
-        Module.FS.mkdir('/res');
-        Module.FS.mkdir('/save');
+        //create some directories we will need (idempotent)
+        try { Module.FS.mkdir('/uploaded'); } catch (e) {}
+        try { Module.FS.mkdir('/res'); } catch (e) {}
+        try { Module.FS.mkdir('/save'); } catch (e) {}
 
 		this.initAudio();
 
-        //canvas capture event
-        if (!this.rivetsData.mobileMode)
+        //canvas capture event (guarded against duplicate registration)
+        if (!this.rivetsData.mobileMode && !this._canvasClickBound)
         {
-            document.getElementById('canvas').addEventListener("click", this.canvasClick.bind(this));
+            this._canvasClickBound = this.canvasClick.bind(this);
+            document.getElementById('canvas').addEventListener("click", this._canvasClickBound);
         }
 	}
 
@@ -2857,26 +3433,15 @@ class MyClass {
 		console.log(text);
 	}
 
-    updateCanvas(rgbSource)
+    updateCanvas(rgbSource32)
 	{
-
-        //this would work too - if not for the FPS counter
-        // myClass.ctx.putImageData(new ImageData(new Uint8ClampedArray(rgbSource), this.frameWidth, this.frameHeight), 0, 0);
-
-        let destinationCounter = 0;
-        for (let y = 0; y < this.frameHeight; y++) 
-        {
-            for (let x = 0; x < this.frameWidth; x++) 
-            {
-                this.rgbaDestination[destinationCounter * 4 + 0] = rgbSource[destinationCounter * 4 + 0];
-                this.rgbaDestination[destinationCounter * 4 + 1] = rgbSource[destinationCounter * 4 + 1];
-                this.rgbaDestination[destinationCounter * 4 + 2] = rgbSource[destinationCounter * 4 + 2];
-                this.rgbaDestination[destinationCounter * 4 + 3] = 255;
-                destinationCounter++;
-            }
+        const dst32 = this.rgbaDestination32;
+        const len = dst32.length;
+        for (let i = 0; i < len; i++) {
+            dst32[i] = rgbSource32[i] | 0xFF000000;
         }
 
-        myClass.ctx.putImageData(new ImageData(this.rgbaDestination, this.frameWidth, this.frameHeight), 0, 0);
+        myClass.ctx.putImageData(this.imageData, 0, 0);
 	}
 
 	canvasClick(){
@@ -2937,3 +3502,5 @@ window["Module"] = {
 
 //sleep module
 window.addEventListener("message", myClass.sleepHandler, { passive: true });
+window.addEventListener("pagehide", () => myClass.cleanup());
+window.addEventListener("beforeunload", () => myClass.cleanup());

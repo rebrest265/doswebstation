@@ -201,12 +201,15 @@ class InputController {
 
     setupMouseMode()
     {
-        document.onkeydown = this.keyDown.bind(this);
-        document.onkeyup = this.keyUp.bind(this);
-        document.getElementById('canvas').addEventListener('mousemove', this.mouseMove.bind(this), false );
-        document.getElementById('canvas').addEventListener('mousedown', this.mouseDown.bind(this), false );
-        document.getElementById('canvas').addEventListener('mouseup', this.mouseUp.bind(this), false );
-        document.getElementById('canvas').addEventListener("mousewheel", function(event) {
+        if (this._mouseModeSetup) return;
+        this._mouseModeSetup = true;
+
+        this._boundKeyDown = this.keyDown.bind(this);
+        this._boundKeyUp = this.keyUp.bind(this);
+        this._boundMouseMove = this.mouseMove.bind(this);
+        this._boundMouseDown = this.mouseDown.bind(this);
+        this._boundMouseUp = this.mouseUp.bind(this);
+        this._boundMouseWheel = function(event) {
             if (event.deltaY > 0)
             {
                 window["myApp"].sendKey(85);
@@ -215,7 +218,17 @@ class InputController {
             {
                 window["myApp"].sendKey(84);
             }
-        });
+        };
+
+        document.addEventListener('keydown', this._boundKeyDown);
+        document.addEventListener('keyup', this._boundKeyUp);
+        const canvas = document.getElementById('canvas');
+        if (canvas) {
+            canvas.addEventListener('mousemove', this._boundMouseMove, false );
+            canvas.addEventListener('mousedown', this._boundMouseDown, false );
+            canvas.addEventListener('mouseup', this._boundMouseUp, false );
+            canvas.addEventListener('wheel', this._boundMouseWheel, { passive: true });
+        }
     }
 
     setupMobileControls(touch_element_id)
@@ -519,7 +532,46 @@ class InputController {
     }
 
     setupGamePad() {
-        window.addEventListener("gamepadconnected", this.initGamePad.bind(this));
+        if (this._gamepadSetup) return;
+        this._gamepadSetup = true;
+        this._boundInitGamePad = this.initGamePad.bind(this);
+        window.addEventListener("gamepadconnected", this._boundInitGamePad);
+    }
+
+    destroy() {
+        if (this._boundKeyDown) {
+            document.removeEventListener('keydown', this._boundKeyDown);
+            this._boundKeyDown = null;
+        }
+        if (this._boundKeyUp) {
+            document.removeEventListener('keyup', this._boundKeyUp);
+            this._boundKeyUp = null;
+        }
+        const canvas = document.getElementById('canvas');
+        if (canvas) {
+            if (this._boundMouseMove) canvas.removeEventListener('mousemove', this._boundMouseMove, false);
+            if (this._boundMouseDown) canvas.removeEventListener('mousedown', this._boundMouseDown, false);
+            if (this._boundMouseUp) canvas.removeEventListener('mouseup', this._boundMouseUp, false);
+            if (this._boundMouseWheel) canvas.removeEventListener('wheel', this._boundMouseWheel);
+        }
+        this._boundMouseMove = null;
+        this._boundMouseDown = null;
+        this._boundMouseUp = null;
+        this._boundMouseWheel = null;
+        this._mouseModeSetup = false;
+
+        if (this._boundInitGamePad) {
+            window.removeEventListener("gamepadconnected", this._boundInitGamePad);
+            this._boundInitGamePad = null;
+        }
+        this._gamepadSetup = false;
+
+        if (this.manager && typeof this.manager.destroy === 'function') {
+            this.manager.destroy();
+            this.manager = null;
+        }
+        this.KeyCodes.length = 0;
+        this.dosControls = null;
     }
 
     setGamePadButtons() {
@@ -693,7 +745,7 @@ class InputController {
 
         let input_controller = this;
         input_controller.Key_Last = event.key;
-        if (this.isNumber(event.keyCode))
+        if (this.isNumber(event.keyCode) && !input_controller.KeyCodes.includes(event.keyCode))
         {
             input_controller.KeyCodes.push(event.keyCode);
         }
